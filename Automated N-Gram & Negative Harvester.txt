@@ -1,0 +1,242 @@
+================================================================================
+SCRIPT NAME: Automated N-Gram & Negative Harvester (Ad Group Level)
+================================================================================
+
+WHAT THIS SCRIPT DOES:
+This script automates Search Query Report (SQR) analysis for massive accounts. 
+It pulls search terms over a custom date range, breaks them down into 1, 2, and 
+3-word combinations (N-grams), and calculates their performance at the Campaign 
+and Ad Group level. 
+
+It outputs to a perfectly formatted Google Sheet with two tabs:
+1. All N-Grams: The top 1,000 highest-spending N-grams.
+2. Recommended Negative Keywords: Any N-gram that spent >$50 with 0 conversions, 
+   pre-formatted as a "phrase match" so you can copy/paste it directly into 
+   Google Ads.
+
+(Note: To prevent memory crashes on large accounts, this script automatically 
+ignores penny-click queries that have spent less than $5.00).
+
+--------------------------------------------------------------------------------
+INSTALLATION INSTRUCTIONS:
+--------------------------------------------------------------------------------
+1. Create a blank Google Sheet. Copy the full URL.
+2. In your Google Ads account, go to Tools & Settings > Scripts.
+3. Click the blue "+" button to add a new script.
+4. Name the script "Automated N-Gram & Negative Harvester".
+5. Delete any placeholder code in the box, and paste the ENTIRE script below.
+6. In the code, find the "CONFIG" section at the very top. 
+7. Paste your Google Sheet URL into the SPREADSHEET_URL line.
+8. (Optional) Adjust the LOOKBACK_DAYS or WASTED_SPEND_THRESHOLD if you want.
+9. Click "Authorize" at the bottom of the screen (you only do this once).
+10. Hit "Save" and schedule it to run Weekly (e.g., Mondays at 6:00 AM).
+
+================================================================================
+⬇️ COPY THE CODE BELOW THIS LINE ⬇️
+================================================================================
+
+/**
+ * N-GRAM ANALYSIS & NEGATIVE RECOMMENDATIONS (Ad Group Level)
+ * Calculates 1, 2, and 3-grams segmented by Campaign and Ad Group.
+ * Built for large accounts: Filters low-spend terms, caps at 1,000 rows, and adds custom padding to columns.
+ */
+
+// =========================================================================
+// 1. CONFIGURATION - TEAM MEMBERS ONLY NEED TO CHANGE THESE VARIABLES
+// =========================================================================
+var CONFIG = {
+  // Paste the full URL of your blank Google Sheet here
+  SPREADSHEET_URL: 'https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID_HERE/edit',
+  
+  // How many days back should the script look? (e.g., 7, 14, 30, 90)
+  LOOKBACK_DAYS: 30,
+
+  // 🛡️ MEMORY SAVER: Only analyze search terms that have spent AT LEAST this much.
+  MINIMUM_TERM_SPEND: 5.00,
+
+  // N-Grams with 0 conversions must spend this much to be flagged as a recommendation.
+  WASTED_SPEND_THRESHOLD: 50 
+};
+// =========================================================================
+
+function main() {
+  Logger.log('Starting N-Gram Analysis...');
+  
+  var spreadsheet = SpreadsheetApp.openByUrl(CONFIG.SPREADSHEET_URL);
+  
+  // 1. Calculate the exact date range based on the Lookback Days
+  var timeZone = AdsApp.currentAccount().getTimeZone();
+  var today = new Date();
+  
+  var endDate = new Date(today.getTime() - (24 * 60 * 60 * 1000)); 
+  var startDate = new Date(today.getTime() - (CONFIG.LOOKBACK_DAYS * 24 * 60 * 60 * 1000));
+  
+  var startDateStr = Utilities.formatDate(startDate, timeZone, 'yyyy-MM-dd');
+  var endDateStr = Utilities.formatDate(endDate, timeZone, 'yyyy-MM-dd');
+  
+  Logger.log('Analyzing data from ' + startDateStr + ' to ' + endDateStr);
+
+  // 2. Pull raw Search Term data via GAQL
+  var minMicros = CONFIG.MINIMUM_TERM_SPEND * 1000000;
+  var query = "SELECT campaign.name, ad_group.name, search_term_view.search_term, " +
+              "metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions " +
+              "FROM search_term_view " +
+              "WHERE segments.date BETWEEN '" + startDateStr + "' AND '" + endDateStr + "' " +
+              "AND metrics.cost_micros >= " + minMicros;
+              
+  var report = AdsApp.search(query);
+  var nGrams = {};
+
+  Logger.log('Processing Search Terms...');
+  
+  // 3. Process N-Grams
+  while (report.hasNext()) {
+    var row = report.next();
+    
+    var rawTerm = String(row.searchTermView.searchTerm || "");
+    if (rawTerm.length > 255) {
+      continue; 
+    }
+    
+    var term = rawTerm.toLowerCase().split(' ');
+    var campName = row.campaign.name;
+    var adGroupName = row.adGroup.name;
+    
+    var imp = parseFloat(row.metrics.impressions || 0);
+    var clicks = parseFloat(row.metrics.clicks || 0);
+    var cost = parseFloat(row.metrics.costMicros || 0) / 1000000; 
+    var conv = parseFloat(row.metrics.conversions || 0);
+
+    var uniqueRowGrams = {};
+
+    for (var n = 1; n <= 3; n++) {
+      for (var i = 0; i <= term.length - n; i++) {
+        var gram = term.slice(i, i + n).join(' ');
+        var key = campName + "|" + adGroupName + "|" + n + "|" + gram; 
+        uniqueRowGrams[key] = { gram: gram, n: n, camp: campName, adg: adGroupName };
+      }
+    }
+    
+    for (var key in uniqueRowGrams) {
+      if (!nGrams[key]) {
+        nGrams[key] = { 
+          campaign: uniqueRowGrams[key].camp,
+          adGroup: uniqueRowGrams[key].adg,
+          nGram: uniqueRowGrams[key].gram, 
+          wordCount: uniqueRowGrams[key].n, 
+          imp: 0, clicks: 0, cost: 0, conv: 0 
+        };
+      }
+      nGrams[key].imp += imp;
+      nGrams[key].clicks += clicks;
+      nGrams[key].cost += cost;
+      nGrams[key].conv += conv;
+    }
+  }
+
+  // 4. Aggregate and Calculate Metrics
+  var allNGrams = [];
+  var negativeRecs = [];
+  
+  for (var key in nGrams) {
+    var item = nGrams[key];
+    
+    var safeGram = String(item.nGram).substring(0, 255);
+    if (/^[=+\-@]/.test(safeGram)) {
+      safeGram = "'" + safeGram; 
+    }
+
+    var cpa = item.conv > 0 ? (item.cost / item.conv) : 0;
+    var cvr = item.clicks > 0 ? (item.conv / item.clicks) : 0;
+    
+    allNGrams.push([
+      item.campaign,
+      item.adGroup,
+      safeGram, 
+      item.wordCount, 
+      item.imp, 
+      item.clicks, 
+      item.cost, 
+      item.conv, 
+      cpa, 
+      cvr
+    ]);
+    
+    if (item.conv === 0 && item.cost >= CONFIG.WASTED_SPEND_THRESHOLD) {
+      negativeRecs.push([
+        item.campaign,
+        item.adGroup,
+        '"' + safeGram + '"', 
+        item.cost,
+        item.conv
+      ]);
+    }
+  }
+
+  // SORTING: Sort arrays by Cost (descending)
+  allNGrams.sort(function(a, b) { return b[6] - a[6]; });
+  negativeRecs.sort(function(a, b) { return b[3] - a[3]; }); 
+  
+  // CAPPING: Limit export to the top 1,000 spending N-Grams
+  allNGrams = allNGrams.slice(0, 1000);
+  var top50Recs = negativeRecs.slice(0, 50);
+
+  // 5. Output to Google Sheets
+  Logger.log('Writing data to Google Sheets...');
+  
+  // --- Tab 1: All N-Grams ---
+  var allSheet = getOrCreateSheet(spreadsheet, 'All N-Grams');
+  allSheet.clear();
+  var allHeaders = [['Campaign', 'Ad Group', 'N-Gram', 'Word Count', 'Impressions', 'Clicks', 'Cost', 'Conversions', 'CPA', 'Conv. Rate']];
+  allSheet.getRange(1, 1, 1, allHeaders[0].length).setValues(allHeaders).setFontWeight('bold');
+  
+  if (allNGrams.length > 0) {
+    allSheet.getRange(2, 1, allNGrams.length, allNGrams[0].length).setValues(allNGrams);
+  }
+  
+  // FORMATTING & PADDED RESIZING
+  allSheet.getRange("E:F").setNumberFormat("#,##0");     
+  allSheet.getRange("G:G").setNumberFormat("$#,##0.00"); 
+  allSheet.getRange("H:H").setNumberFormat("#,##0");     
+  allSheet.getRange("I:I").setNumberFormat("$#,##0.00"); 
+  allSheet.getRange("J:J").setNumberFormat("0.00%");     
+  autoResizeWithPadding(allSheet, 1, 10, 25); 
+  
+  // --- Tab 2: Recommended Negative Keywords ---
+  var recsSheet = getOrCreateSheet(spreadsheet, 'Recommended Negative Keywords');
+  recsSheet.clear();
+  
+  var recHeaders = [['Campaign', 'Ad Group', 'Phrase Match Negative', 'Wasted Cost', 'Conversions']];
+  recsSheet.getRange(1, 1, 1, recHeaders[0].length).setValues(recHeaders).setFontWeight('bold');
+  
+  if (top50Recs.length > 0) {
+    recsSheet.getRange(2, 1, top50Recs.length, top50Recs[0].length).setValues(top50Recs);
+  } else {
+    recsSheet.getRange(2, 1).setValue("Great news! No N-Grams hit your wasted spend threshold for this period.");
+  }
+  
+  // FORMATTING & PADDED RESIZING
+  recsSheet.getRange("D:D").setNumberFormat("$#,##0.00"); 
+  recsSheet.getRange("E:E").setNumberFormat("#,##0");     
+  autoResizeWithPadding(recsSheet, 1, 5, 25); 
+
+  Logger.log('✅ Success! Google Sheet updated and formatted.');
+}
+
+// Helper function 1: Find or create a tab in the Google Sheet
+function getOrCreateSheet(spreadsheet, sheetName) {
+  var sheet = spreadsheet.getSheetByName(sheetName);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(sheetName);
+  }
+  return sheet;
+}
+
+// Helper function 2: Auto-resize columns and add visual padding
+function autoResizeWithPadding(sheet, startCol, numCols, paddingPixels) {
+  sheet.autoResizeColumns(startCol, numCols);
+  for (var col = startCol; col < startCol + numCols; col++) {
+    var currentWidth = sheet.getColumnWidth(col);
+    sheet.setColumnWidth(col, currentWidth + paddingPixels);
+  }
+}
